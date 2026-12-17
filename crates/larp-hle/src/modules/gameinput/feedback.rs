@@ -51,6 +51,7 @@ pub(crate) fn set_feedback_strength(strength: u32) {
         GENERATION.store(next.0, Ordering::Release);
         if !next.enabled() {
             playstation::clear_triggers();
+            super::sdl::clear_trigger_levels();
             haptics::clear_pending();
         }
         tracing::info!(

@@ -222,7 +222,10 @@ pub(super) fn enabled() -> bool {
 #[cfg(windows)]
 fn sync_active_hooks() {
     let active = enabled();
-    larp_loader::vehicle_notch::set_active(active);
+    // Fork: the R2 throttle notch also runs for the pads SDL drives, which
+    // feel it as a trigger kick (`super::sdl`); the rumble curve stays the
+    // DualSense's alone.
+    larp_loader::vehicle_notch::set_active(active || super::sdl::host_trigger_effects());
     larp_loader::ps5_rumble::set_active(active);
 }
 
@@ -652,7 +655,7 @@ pub(super) fn install_hook() {
     // SAFETY: `base` is the mapped title image (`size` bytes) and title
     // code is not running yet.
     unsafe {
-        larp_loader::vehicle_notch::install(base, size, log, active);
+        larp_loader::vehicle_notch::install(base, size, log, active || super::sdl::host_trigger_effects());
         larp_loader::ps5_rumble::install(base, size, active);
     }
 }
@@ -682,8 +685,70 @@ unsafe extern "system" fn apply_hook(
     {
         // SAFETY: the list is the title's, and `capture` checks every pointer.
         unsafe { capture(base, list) };
+    } else if !enabled()
+        && super::sdl::host_trigger_effects()
+        && let Some(base) = crate::runtime::main_image()
+    {
+        // Fork: no PlayStation pad takes the effects; the triggers' go to
+        // the pads SDL drives as trigger rumble.
+        // SAFETY: as above; `capture_host` checks every pointer the same way.
+        unsafe { capture_host(base, list) };
     }
     result
+}
+
+/// Fork: the trigger effects among the objects the title built, for the pads
+/// SDL drives (`super::sdl::set_trigger_effect`). The walk is [`capture`]'s.
+#[cfg(windows)]
+unsafe fn capture_host(base: usize, list: *const std::ffi::c_void) {
+    if list.is_null() {
+        return;
+    }
+    // SAFETY: the title passes this layout.
+    let objects =
+        unsafe { std::ptr::read_unaligned(list.cast::<*const *const std::ffi::c_void>()) };
+    // SAFETY: the count follows the pointer.
+    let count = unsafe { std::ptr::read_unaligned((list as *const u8).add(8).cast::<u32>()) };
+    if objects.is_null() || count == 0 || count > 64 {
+        return;
+    }
+    let in_image = |address: usize, size: usize| {
+        address >= base && address.saturating_add(size) <= base.saturating_add(IMAGE_MAX)
+    };
+    for index in 0..count as usize {
+        // SAFETY: checked pointer array.
+        let object = unsafe { std::ptr::read_unaligned(objects.add(index)) };
+        if object.is_null() {
+            continue;
+        }
+        // SAFETY: the object starts with its vtable.
+        let vtable = unsafe { std::ptr::read_unaligned(object.cast::<usize>()) };
+        if !in_image(vtable, 16) {
+            continue;
+        }
+        // SAFETY: the type getter is the object's second vtable method.
+        let getter = unsafe { std::ptr::read_unaligned((vtable as *const usize).add(1)) };
+        if !in_image(getter, 1) {
+            continue;
+        }
+        let getter: unsafe extern "system" fn(*const std::ffi::c_void) -> i32 =
+            unsafe { std::mem::transmute(getter) };
+        // SAFETY: a method of this object's vtable.
+        let ty = unsafe { getter(object) };
+        // SAFETY: the object has its target at +8 and its values from +0x10.
+        let target = unsafe { std::ptr::read_unaligned((object as *const u8).add(8).cast::<u32>()) };
+        // SAFETY: as above.
+        let values = unsafe { std::ptr::read_unaligned((object as *const u8).add(0x10).cast::<[u8; 16]>()) };
+        note_target(ty, target);
+        let side = match target {
+            2 => 0,
+            3 => 1,
+            _ => continue,
+        };
+        if let Some(effect) = super::ps5_trigger::decode(ty, &values) {
+            super::sdl::set_trigger_effect(side, effect);
+        }
+    }
 }
 
 /// Logs each effect kind and target the first time the title sends it.

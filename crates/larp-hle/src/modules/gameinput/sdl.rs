@@ -25,6 +25,7 @@
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -34,6 +35,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
 };
 
+use super::ps5_trigger::Trigger as PadEffect;
 use super::{
     A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, Motors, PADS, Packets, PadState,
     RIGHT, RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, Ticker, UP, VIEW, X, Y, host, lock,
@@ -171,6 +173,7 @@ api! {
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
     rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
+    rumble_gamepad_triggers: c"SDL_RumbleGamepadTriggers" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
 }
 
 impl Api {
@@ -261,6 +264,205 @@ struct Snapshot {
     changes: u32,
     /// Whether this pad is a PlayStation controller (DualSense / DualShock 4).
     is_playstation: bool,
+}
+
+/// Fork: the title's trigger levels (`SetRumble`'s third and fourth level),
+/// left in the high word and right in the low, for the pads SDL drives: an
+/// Xbox pad's impulse triggers (`SDL_RumbleGamepadTriggers`). The thread
+/// sends a change at its next tick and holds a level as it holds the
+/// motors' ([`RUMBLE_HOLD_MS`], [`RUMBLE_RESEND`]); 0 stops.
+static TRIGGER_LEVELS: AtomicU32 = AtomicU32::new(0);
+
+/// The title asked for these trigger levels (0 to 1 each).
+pub(super) fn set_trigger_levels(left: f32, right: f32) {
+    let speed = |level: f32| u32::from((level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16);
+    let packed = (speed(left) << 16) | speed(right);
+    TRIGGER_LEVELS.store(packed, Ordering::Relaxed);
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if packed != 0 && !SAID.swap(true, Ordering::Relaxed) {
+        tracing::info!(left = f64::from(left), right = f64::from(right), "host pads (fork): the title asked for trigger rumble (said once)");
+    }
+}
+
+/// Feedback was muted: the triggers stop at the thread's next tick.
+pub(super) fn clear_trigger_levels() {
+    TRIGGER_LEVELS.store(0, Ordering::Relaxed);
+}
+
+/// Fork: the title drives the triggers with the PS5 build's adaptive-trigger
+/// effects (`super::ps5_trigger`), not with `SetRumble`'s trigger levels
+/// (they stayed 0 through driving and shooting on an Xbox pad). With no
+/// PlayStation pad taking them, the effects the title sets
+/// (`super::playstation`'s apply hook) are kept here, left then right, and the
+/// thread turns them into trigger rumble on the pads SDL drives
+/// ([`effect_level`]). `LARP_XBOX_TRIGGER_EFFECTS=0` turns that off.
+static TRIGGER_EFFECTS: Mutex<[PadEffect; 2]> = Mutex::new([PadEffect::Off; 2]);
+
+/// Whether the title's trigger effects become trigger rumble on SDL's pads.
+pub(super) fn host_trigger_effects() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_XBOX_TRIGGER_EFFECTS")
+            .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"));
+        tracing::info!(
+            on,
+            "host pads (fork): the title's PS5 trigger effects as trigger rumble on SDL's pads (LARP_XBOX_TRIGGER_EFFECTS)"
+        );
+        on
+    })
+}
+
+/// The title set `effect` on a trigger (`side` 0 left, 1 right).
+pub(super) fn set_trigger_effect(side: usize, effect: PadEffect) {
+    let mut effects = lock(&TRIGGER_EFFECTS);
+    if side < 2 && effects[side] != effect {
+        effects[side] = effect;
+        // Each distinct effect is said once (64 at most): what a weapon or
+        // a vehicle asks for is read from the log.
+        static SEEN: Mutex<Vec<(usize, PadEffect)>> = Mutex::new(Vec::new());
+        if effect != PadEffect::Off {
+            let mut seen = lock(&SEEN);
+            if seen.len() < 64 && !seen.contains(&(side, effect)) {
+                seen.push((side, effect));
+                tracing::info!(side, ?effect, "host pads (fork): the title set a trigger effect (each distinct one said once)");
+            }
+        }
+    }
+}
+
+/// How long a weapon effect's give-way is felt as a kick.
+const WEAPON_PULSE: Duration = Duration::from_millis(70);
+/// The least time between two changes of a pad's trigger rumble (a stop is
+/// sent at once): each is a write to the pad on the thread that reads it.
+const TRIGGER_MIN_GAP: Duration = Duration::from_millis(15);
+
+/// How the title's resistance effects are felt, and how strong
+/// (`LARP_XBOX_TRIGGER_FEEDBACK`: `bump`, the default, a kick as the trigger
+/// meets more resistance; `hold`, a rumble while it is held against some;
+/// `both`; `off`. `LARP_XBOX_TRIGGER_GAIN`: a percentage on the resistance's
+/// own strength, 150 unless set, 50 to 800). `test`: the first full pull of a
+/// trigger buzzes it (`LARP_XBOX_TRIGGER_TEST=0` turns that off).
+struct FxConfig {
+    bump: bool,
+    hold: bool,
+    gain: u32,
+    test: bool,
+}
+
+fn fx_config() -> &'static FxConfig {
+    static CONFIG: std::sync::OnceLock<FxConfig> = std::sync::OnceLock::new();
+    CONFIG.get_or_init(|| {
+        let word = std::env::var("LARP_XBOX_TRIGGER_FEEDBACK").unwrap_or_default();
+        let word = word.trim().to_ascii_lowercase();
+        let (bump, hold) = match word.as_str() {
+            "off" | "0" => (false, false),
+            "hold" => (false, true),
+            "both" => (true, true),
+            _ => (true, false),
+        };
+        let gain = std::env::var("LARP_XBOX_TRIGGER_GAIN")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(150)
+            .clamp(50, 800);
+        let test = !std::env::var("LARP_XBOX_TRIGGER_TEST").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"));
+        tracing::info!(
+            bump,
+            hold,
+            gain,
+            test,
+            "host pads (fork): resistance effects as trigger rumble (LARP_XBOX_TRIGGER_FEEDBACK, LARP_XBOX_TRIGGER_GAIN, LARP_XBOX_TRIGGER_TEST)"
+        );
+        FxConfig { bump, hold, gain, test }
+    })
+}
+
+/// The resistance (0 to 8) `effect` puts on a trigger in `zone`.
+fn resistance(effect: PadEffect, zone: u8) -> u8 {
+    match effect {
+        PadEffect::Feedback { position, strength } => {
+            if zone >= position.min(9) { strength.min(8) } else { 0 }
+        }
+        PadEffect::MultiFeedback(strengths) => strengths[usize::from(zone.min(9))].min(8),
+        PadEffect::Slope { start, end, start_strength, end_strength } => {
+            let (start, end) = (start.min(9), end.min(9));
+            if zone < start {
+                0
+            } else if zone >= end || end <= start {
+                end_strength.min(8)
+            } else {
+                let (from, to) = (i32::from(start_strength), i32::from(end_strength));
+                (from + (to - from) * i32::from(zone - start) / i32::from(end - start)).clamp(0, 8) as u8
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// What a pad's trigger keeps between ticks for [`effect_level`].
+#[derive(Clone, Copy, Default)]
+struct Pulse {
+    /// The resistance the trigger met at the last tick (0 while released).
+    resist: u8,
+    /// The zone (0 to 9) the trigger was in at the last tick.
+    zone: u8,
+    /// A kick being played: until when, and how strong.
+    until: Option<Instant>,
+    strength: u16,
+}
+
+/// The trigger rumble for `effect` with the trigger at `axis` (0 to 32767):
+/// a vibration is felt at its amplitude while the trigger is held in its
+/// zones; a weapon's resistance giving way is a short kick as the trigger
+/// passes its end; plain resistance has nothing like it on these pads.
+fn effect_level(effect: PadEffect, axis: i16, pulse: &mut Pulse, now: Instant) -> u16 {
+    let zone = ((i32::from(axis.max(0)) * 10) / 32768).min(9) as u8;
+    let pressed = axis > 1500;
+    let scale = |v: u8| (u32::from(v.min(8)) * u32::from(u16::MAX) / 8) as u16;
+    let level = match effect {
+        PadEffect::Vibration { position, amplitude, .. } => {
+            if pressed && zone >= position.min(9) { scale(amplitude) } else { 0 }
+        }
+        PadEffect::MultiVibration { amplitudes, .. } => {
+            if pressed { scale(amplitudes[usize::from(zone)]) } else { 0 }
+        }
+        PadEffect::Weapon { end, strength, .. } => {
+            let end = end.min(9);
+            if pulse.zone < end && zone >= end {
+                pulse.until = Some(now + WEAPON_PULSE);
+                // The title's strengths are low (2 of 8 on a pistol): with
+                // the resistance's gain, as that kick is.
+                let gain = fx_config().gain;
+                pulse.strength = (u32::from(scale(strength)) * gain / 100).min(u32::from(u16::MAX)) as u16;
+            }
+            0
+        }
+        PadEffect::Off
+        | PadEffect::Feedback { .. }
+        | PadEffect::MultiFeedback(_)
+        | PadEffect::Slope { .. } => 0,
+    };
+    // Resistance: a kick as it rises under the finger, and with `hold` a
+    // rumble while the trigger is held against it.
+    let config = fx_config();
+    let met = if pressed { resistance(effect, zone) } else { 0 };
+    let boosted = |v: u8| (u32::from(scale(v)) * config.gain / 100).min(u32::from(u16::MAX)) as u16;
+    if config.bump && met > pulse.resist {
+        pulse.until = Some(now + WEAPON_PULSE);
+        pulse.strength = boosted(met);
+    }
+    let level = if config.hold && met > 0 { level.max(boosted(met) / 3) } else { level };
+    pulse.resist = met;
+    pulse.zone = zone;
+    let kick = match pulse.until {
+        Some(until) if now < until => pulse.strength,
+        Some(_) => {
+            pulse.until = None;
+            0
+        }
+        None => 0,
+    };
+    level.max(kick)
 }
 
 /// Between the thread and the source.
@@ -380,6 +582,13 @@ struct Pad {
     raw: Raw,
     /// The speeds being held, and when they were last sent.
     rumble: Option<(Motors, Instant)>,
+    /// Fork: the trigger levels being held ([`TRIGGER_LEVELS`]'s packing),
+    /// and when they were last sent.
+    triggers: Option<(u32, Instant)>,
+    /// Fork: each trigger's state for the title's effects, left then right.
+    trigger_fx: [Pulse; 2],
+    /// Fork: the test buzz being played, until when.
+    trigger_test: Option<Instant>,
 }
 
 /// A pad's state as SDL gives it: our button bits, the axes.
@@ -452,6 +661,15 @@ struct Thread<'a> {
     refused: Vec<u32>,
     /// SDL refused a rumble (said once).
     rumble_refused: bool,
+    /// Fork: SDL refused a trigger rumble: not asked again before this time
+    /// (a pad SDL has not matched to its Windows.Gaming.Input twin yet
+    /// refuses until a button is pressed), and how often that was said.
+    trigger_retry: Option<Instant>,
+    trigger_refusals: u32,
+    /// Fork: a trigger rumble was sent (said once).
+    trigger_sent: bool,
+    /// Fork: the test buzz was started (or is off).
+    trigger_tested: bool,
 }
 
 /// The thread that owns SDL: starts it, tells `ready` how it went, then
@@ -471,6 +689,10 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         changes: [0; PADS],
         refused: Vec::new(),
         rumble_refused: false,
+        trigger_retry: None,
+        trigger_refusals: 0,
+        trigger_sent: false,
+        trigger_tested: false,
     };
     // The first poll sees the pads there are.
     thread.tick();
@@ -493,6 +715,7 @@ impl Thread<'_> {
         self.plug();
         self.read();
         self.rumble();
+        self.triggers();
     }
 
     /// Closes the pads that went, opens those that came.
@@ -544,6 +767,9 @@ impl Thread<'_> {
                 name,
                 raw,
                 rumble: None,
+                triggers: None,
+                trigger_fx: [Pulse::default(); 2],
+                trigger_test: None,
             });
             self.changes[slot] = self.changes[slot].wrapping_add(1);
             lock(&self.shared.pads)[slot] = Some(Snapshot {
@@ -623,6 +849,86 @@ impl Thread<'_> {
                 );
             }
             pad.rumble = (!stop).then(|| (request, Instant::now()));
+        }
+    }
+
+    /// Fork: sends each open pad its trigger rumble when it changes, and
+    /// again what is held; 0, 0 stops. A trigger's level is the greater of
+    /// the title's own (`SetRumble`) and what its PS5 effect comes to with the
+    /// trigger where it is ([`effect_level`]). After a refusal SDL is not
+    /// asked again for two seconds (the first five refusals are said).
+    fn triggers(&mut self) {
+        let now = Instant::now();
+        if self.trigger_retry.is_some_and(|at| now < at) {
+            return;
+        }
+        let asked = TRIGGER_LEVELS.load(Ordering::Relaxed);
+        let effects = if host_trigger_effects() && super::Feedback::current().enabled() {
+            *lock(&TRIGGER_EFFECTS)
+        } else {
+            [PadEffect::Off; 2]
+        };
+        for (slot, pad) in self.pads.iter_mut().enumerate() {
+            let Some(pad) = pad else {
+                continue;
+            };
+            let mut levels = [(asked >> 16) as u16, asked as u16];
+            for side in 0..2 {
+                let level = effect_level(effects[side], pad.raw.axes[4 + side], &mut pad.trigger_fx[side], now);
+                levels[side] = levels[side].max(level);
+            }
+            // The test: the first full pull of either trigger buzzes both.
+            if !self.trigger_tested && fx_config().test && pad.raw.axes[4].max(pad.raw.axes[5]) > 30000 {
+                self.trigger_tested = true;
+                pad.trigger_test = Some(now + Duration::from_millis(350));
+                tracing::info!(slot, "host pads (fork): trigger test buzz started (first full pull)");
+            }
+            match pad.trigger_test {
+                Some(until) if now < until => levels = [levels[0].max(45000), levels[1].max(45000)],
+                Some(_) => pad.trigger_test = None,
+                None => {}
+            }
+            let wanted = (u32::from(levels[0]) << 16) | u32::from(levels[1]);
+            let send = match pad.triggers {
+                Some((held, sent)) if held == wanted => wanted != 0 && sent.elapsed() >= RUMBLE_RESEND,
+                Some((_, sent)) => wanted == 0 || sent.elapsed() >= TRIGGER_MIN_GAP,
+                None => wanted != 0,
+            };
+            if !send {
+                continue;
+            }
+            let stop = wanted == 0;
+            // SAFETY: an open gamepad.
+            let sent = unsafe {
+                (self.api.rumble_gamepad_triggers)(
+                    pad.gamepad,
+                    levels[0],
+                    levels[1],
+                    if stop { 0 } else { RUMBLE_HOLD_MS },
+                )
+            };
+            if !sent {
+                self.trigger_retry = Some(now + Duration::from_secs(2));
+                // The test buzz is armed again: it was not felt.
+                pad.trigger_test = None;
+                self.trigger_tested = false;
+                if self.trigger_refusals < 5 {
+                    self.trigger_refusals += 1;
+                    tracing::warn!(
+                        slot,
+                        name = %pad.name,
+                        "host pads (fork): SDL refused a trigger rumble (asked again in 2 s): {}",
+                        self.api.error()
+                    );
+                }
+                return;
+            }
+            self.trigger_retry = None;
+            if !stop && !self.trigger_sent {
+                self.trigger_sent = true;
+                tracing::info!(slot, name = %pad.name, left = levels[0], right = levels[1], "host pads (fork): trigger rumble sent to the pad (said once)");
+            }
+            pad.triggers = Some((wanted, now));
         }
     }
 
