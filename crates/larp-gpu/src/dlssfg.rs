@@ -2310,6 +2310,7 @@ fn streamline_frame(
                 presented_each = presented,
                 most_generated = most,
                 hudless = has_hudless,
+                dynamic = crate::streamline::dlssg_dynamic_active(),
                 "DLSS frame generation: running"
             );
         }
@@ -2325,7 +2326,9 @@ fn streamline_frame(
     const SL_STUCK_AFTER: u32 = 90;
     const SL_STUCK_TRIES: u32 = 3;
     const SL_RETRY_COOLDOWN: Duration = Duration::from_secs(15);
-    if focus_regained || presented >= 2 {
+    // Fork: the dynamic mode may show one frame a present by its own choice
+    // (the title already at the target rate); that is not a stuck generator.
+    if focus_regained || presented >= 2 || crate::streamline::dlssg_dynamic_active() {
         STUCK.store(0, Relaxed);
         TRIES.store(0, Relaxed);
         *held(&LAST_RETRY) = None;
