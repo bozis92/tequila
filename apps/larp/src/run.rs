@@ -297,6 +297,10 @@ pub fn run(
     larp_hle::pausequit::install(&hash, image.base());
     larp_hle::vehicle::install_for(&hash, image.base());
     larp_hle::native_actions::install_for(&hash, image.base());
+    // Fork: task-graph join wake and title-main priority (LARP_JOIN_WAKE, LARP_MAIN_PRIO), from
+    // larp-more-better 0.6.3. Before `render_phases`, as there.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::joinwake::install(&hash, image.base(), None) };
     crate::hooks::render_phases(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());
     crate::hooks::reflex(&hash, image.base());

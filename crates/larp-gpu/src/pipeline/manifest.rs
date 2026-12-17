@@ -311,7 +311,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DSTORAGE_MIP_NORMAL_PRIO",
 ];
 /// Nor do those with these prefixes.
-const RUNTIME_ONLY_PREFIXES: [&str; 7] = [
+const RUNTIME_ONLY_PREFIXES: [&str; 10] = [
     "LARP_PRELOAD_",
     "LARP_LOG_",
     "LARP_FRAME_WARP",
@@ -321,6 +321,11 @@ const RUNTIME_ONLY_PREFIXES: [&str; 7] = [
     "LARP_XBOX_",
     "LARP_PAUSE_QUIT",
     "LARP_DLSSG_",
+    // Fork: the join wake and the title-main priority (larp-more-better 0.6.3)
+    // only change when threads wake.
+    "LARP_JOIN_WAKE",
+    "LARP_JOINWAKE_",
+    "LARP_MAIN_PRIO",
 ];
 
 /// `LARP_WARM_MANIFEST`.
