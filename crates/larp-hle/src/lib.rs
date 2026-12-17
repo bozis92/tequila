@@ -13,6 +13,7 @@
 
 pub mod firstperson;
 pub mod impulse;
+pub mod pausequit;
 mod host;
 pub mod modules;
 pub mod mouselook;

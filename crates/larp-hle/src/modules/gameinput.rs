@@ -807,6 +807,8 @@ fn menu_input(
     chord: bool,
 ) -> (PadState, Vec<KeyState>) {
     let held = menu_held(&pad, &keys, back.held, chord);
+    // Fork: L3 + R3 held in the title's pause menu leaves the game.
+    crate::pausequit::poll(pad.buttons, LEFT_STICK | RIGHT_STICK);
     let anything = !keys.is_empty() || pad.pressed();
     let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
     let (taken, closing) = crate::settings::input_with_pad_ids(held, anything, &raw_vks, back.ids);

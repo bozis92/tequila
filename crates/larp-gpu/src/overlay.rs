@@ -207,6 +207,22 @@ pub(crate) fn menu_shown() -> bool {
     SLOTS[Place::Middle as usize].shown.load(Ordering::Acquire)
 }
 
+/// Fork: a one-line hint at the top (the pause menu's "leave the game"), in
+/// the top's place (shared with the pipeline progress).
+pub fn show_hint(panel: Panel) {
+    put(Place::Top, panel);
+}
+
+/// Fork: takes the hint away.
+pub fn hide_hint() {
+    take_away(Place::Top);
+}
+
+/// Fork: whether the top's place is showing.
+pub fn hint_shown() -> bool {
+    SLOTS[Place::Top as usize].shown.load(Ordering::Acquire)
+}
+
 /// Whether a panel is to be drawn.
 pub(crate) fn shown() -> bool {
     SHOWN.load(Ordering::Acquire)
