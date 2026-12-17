@@ -311,7 +311,17 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DSTORAGE_MIP_NORMAL_PRIO",
 ];
 /// Nor do those with these prefixes.
-const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
+const RUNTIME_ONLY_PREFIXES: [&str; 7] = [
+    "LARP_PRELOAD_",
+    "LARP_LOG_",
+    "LARP_FRAME_WARP",
+    // Fork (bozis92): pad feedback, the pause-menu quit and dynamic frame
+    // generation change no pipeline.
+    "LARP_IMPULSE_",
+    "LARP_XBOX_",
+    "LARP_PAUSE_QUIT",
+    "LARP_DLSSG_",
+];
 
 /// `LARP_WARM_MANIFEST`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

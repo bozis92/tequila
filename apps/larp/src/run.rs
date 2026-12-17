@@ -322,6 +322,10 @@ pub fn run(
     #[cfg(feature = "diagnostics")]
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
+    // Fork: vehicle feedback on the Xbox pads' impulse triggers (LARP_IMPULSE_VEHICLE, on unless 0):
+    // the title's script update hooked, then its script functions checked.
+    unsafe { larp_hle::scripthook::install(&hash, image.base(), image.info().size_of_image as usize) };
+    larp_hle::impulse::install();
     crate::heap_events::heap_events(&hash, image.base());
     let late = LateDlls {
         host: resolver.host.clone(),

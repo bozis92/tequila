@@ -12,6 +12,7 @@
 //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
 
 pub mod firstperson;
+pub mod impulse;
 mod host;
 pub mod modules;
 pub mod mouselook;
@@ -20,6 +21,7 @@ pub mod population;
 mod registry;
 pub mod rainrange;
 pub mod runtime;
+pub mod scripthook;
 pub mod settings;
 // Ported from larpcity/larp v1.3.0 (#3179): rescues the title's spatial audio setup when the
 // default endpoint refuses it, which otherwise leaves the game silent.

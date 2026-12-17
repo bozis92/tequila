@@ -868,11 +868,26 @@ impl Thread<'_> {
         } else {
             [PadEffect::Off; 2]
         };
+        // Fork: the vehicle feedback (`crate::impulse`) reads the first pad's
+        // trigger pulls as brake and gas, and its levels join the others.
+        if let Some(first) = self.pads.iter().flatten().next() {
+            crate::impulse::pad_triggers(
+                f32::from(first.raw.axes[4].max(0)) / 32767.0,
+                f32::from(first.raw.axes[5].max(0)) / 32767.0,
+            );
+        }
+        let vehicle = if super::Feedback::current().enabled() {
+            let (l, r) = crate::impulse::vehicle_levels();
+            [(l.clamp(0.0, 1.0) * 65535.0) as u16, (r.clamp(0.0, 1.0) * 65535.0) as u16]
+        } else {
+            [0, 0]
+        };
         for (slot, pad) in self.pads.iter_mut().enumerate() {
             let Some(pad) = pad else {
                 continue;
             };
             let mut levels = [(asked >> 16) as u16, asked as u16];
+            levels = [levels[0].max(vehicle[0]), levels[1].max(vehicle[1])];
             for side in 0..2 {
                 let level = effect_level(effects[side], pad.raw.axes[4 + side], &mut pad.trigger_fx[side], now);
                 levels[side] = levels[side].max(level);
