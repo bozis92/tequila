@@ -1,0 +1,54 @@
+name: build
+
+# Fork bozis92/tequila: compila o tequila.exe (camada do jogo) para Windows x64
+# como o scripts/build-release.ps1 (fat LTO, 1 codegen unit, x86-64-v3).
+# O launcher nao e compilado; o shader-replace vem da instalacao do Tequila.
+on:
+  push:
+    branches: ["claude/**", "main"]
+    paths-ignore: ["**.md"]
+  workflow_dispatch:
+
+jobs:
+  tequila:
+    runs-on: windows-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust (rust-toolchain.toml)
+        shell: pwsh
+        run: |
+          rustup show
+          rustc --version
+      - name: DXC do Windows SDK
+        shell: pwsh
+        run: |
+          $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+          $dxc = Get-ChildItem -LiteralPath $kits -Directory |
+            Where-Object Name -Match '^\d+\.\d+(\.\d+){0,2}$' |
+            Sort-Object { [version]$_.Name } -Descending |
+            ForEach-Object { Join-Path $_.FullName 'x64\dxc.exe' } |
+            Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          if (-not $dxc) { throw 'dxc.exe nao encontrado no Windows SDK do runner' }
+          & $dxc --version
+          "DXC=$dxc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: cargo build
+        shell: pwsh
+        env:
+          CARGO_PROFILE_RELEASE_DEBUG: "0"
+          CARGO_PROFILE_RELEASE_LTO: fat
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+          RUSTFLAGS: "-C target-cpu=x86-64-v3"
+        run: |
+          $env:TEQUILA_BUILD_ID = '0.3.0-bozis92-' + $env:GITHUB_SHA.Substring(0, 7)
+          cargo build --release --locked -p larp --target x86_64-pc-windows-msvc
+      - name: Juntar saida
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item target\x86_64-pc-windows-msvc\release\tequila.exe out\
+          Get-FileHash out\tequila.exe -Algorithm SHA256 | Format-List
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tequila-release-${{ github.sha }}
+          path: out
